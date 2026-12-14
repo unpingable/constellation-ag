@@ -451,7 +451,7 @@ impl FakeDocket {
         }
     }
 
-    fn settle(&self, issuance: &AgIssuanceRefV1, outcome: KnownOutcomeV1) {
+    fn settle(&self, issuance: &AgIssuanceRefV1, outcome: KnownOutcomeV1) -> DocketSettlementV1 {
         let mut state = self.shared.lock().unwrap();
         let Some(FakeAttemptState::Accepted(custody) | FakeAttemptState::Indeterminate(custody, _)) =
             state.attempts.get(issuance).cloned()
@@ -460,24 +460,25 @@ impl FakeDocket {
         };
         let settlement = DocketSettlementV1 {
             schema: DOCKET_SETTLEMENT_SCHEMA_V1.to_owned(),
-            settlement: SettlementRefV1::from_digest(digest(match outcome {
-                KnownOutcomeV1::Success => "known-success",
-                KnownOutcomeV1::Failure => "known-failure",
-            })),
+            settlement: SettlementRefV1::from_digest(digest(&format!(
+                "settlement-{}-{outcome:?}",
+                issuance.as_str()
+            ))),
             issuance: custody.issuance.clone(),
             attempt: custody.attempt.clone(),
             executor_marker: custody.executor_marker.clone(),
-            receipt: ReceiptRefV1::from_digest(digest("receipt")),
+            receipt: ReceiptRefV1::from_digest(digest(&format!("receipt-{}", issuance.as_str()))),
             outcome,
             settled_at_unix_ms: NOW + 20,
         };
         state.attempts.insert(
             issuance.clone(),
-            FakeAttemptState::Settled(custody, settlement),
+            FakeAttemptState::Settled(custody, settlement.clone()),
         );
+        settlement
     }
 
-    fn make_indeterminate(&self, issuance: &AgIssuanceRefV1) {
+    fn make_indeterminate(&self, issuance: &AgIssuanceRefV1) -> IndeterminateOutcomeV1 {
         let mut state = self.shared.lock().unwrap();
         let Some(FakeAttemptState::Accepted(custody)) = state.attempts.get(issuance).cloned()
         else {
@@ -491,8 +492,9 @@ impl FakeDocket {
         };
         state.attempts.insert(
             issuance.clone(),
-            FakeAttemptState::Indeterminate(custody, indeterminate),
+            FakeAttemptState::Indeterminate(custody, indeterminate.clone()),
         );
+        indeterminate
     }
 
     fn set_panic_after_accept(&self) {
@@ -1548,7 +1550,16 @@ fn advance_to_spent(
             NOW + 1,
         )
         .unwrap();
-    engine.require_standing(NOW + 2).unwrap();
+    authorize_proposal(engine, observation, standing, NOW + 2)
+}
+
+fn authorize_proposal(
+    engine: &mut CampaignEngineV1,
+    observation: &mut ObservationBoundary,
+    standing: &mut StandingBoundary,
+    now: u64,
+) -> OccurrenceSnapshotV1 {
+    engine.require_standing(now).unwrap();
     engine
         .decide(
             observation,
@@ -1558,7 +1569,7 @@ fn advance_to_spent(
             OBSERVATION_RESOLVER_ID,
             STANDING_RESOLVER_ID,
             MAX_STANDING_TTL_MS,
-            NOW + 3,
+            now + 1,
         )
         .unwrap();
     engine
@@ -1570,7 +1581,7 @@ fn advance_to_spent(
             OBSERVATION_RESOLVER_ID,
             STANDING_RESOLVER_ID,
             MAX_STANDING_TTL_MS,
-            NOW + 4,
+            now + 2,
         )
         .unwrap()
 }
@@ -1903,6 +1914,158 @@ fn standing_revocation_after_spend_is_prospective_and_preserves_exact_issuance()
     assert_eq!(dispatched.issuance(), Some(&issuance));
     assert_eq!(engine.replay().unwrap().ag_spends, 1);
     assert_eq!(docket.accept_calls(), 1);
+}
+
+fn interrupted_dispatch(directory: &TempDir, docket: &mut FakeDocket) -> OccurrenceSnapshotV1 {
+    let mut engine = create_engine(directory, ResidualSetV1::default());
+    advance_to_spent(
+        &mut engine,
+        &mut ObservationBoundary::current(clean_basis()),
+        &mut StandingBoundary::current(),
+    );
+    engine.dispatch(docket, NOW + 5).unwrap()
+}
+
+#[test]
+fn restart_after_dispatch_keeps_docket_indeterminacy() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("campaign.sqlite");
+    let mut docket = FakeDocket::default();
+    let dispatched = interrupted_dispatch(&directory, &mut docket);
+    let expected = docket.make_indeterminate(&dispatched.issuance().unwrap().issuance);
+    let mut engine = CampaignEngineV1::open(&database).unwrap();
+    let CampaignRecoveryV1::Advanced(current) = engine.recover(&mut docket, NOW + 6).unwrap()
+    else {
+        panic!("expected Docket indeterminacy")
+    };
+    assert_eq!(current.prior_state_digest(), dispatched.state_digest());
+    assert_eq!(current.indeterminate(), Some(&expected));
+    let mut conflicting = expected;
+    conflicting.evidence = digest("conflicting-evidence");
+    assert!(GovernedLoopKernelV1::require_reconciliation(&current, conflicting).is_err());
+}
+
+#[test]
+fn restart_after_dispatch_records_only_the_exact_settlement() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut docket = FakeDocket::default();
+    let dispatched = interrupted_dispatch(&directory, &mut docket);
+    let mut engine = CampaignEngineV1::open(&directory.path().join("campaign.sqlite")).unwrap();
+    // A failed query supplies no evidence, even for a placeholder.
+    assert!(engine.recover(&mut FakeDocket::default(), NOW + 6).is_err());
+    assert_eq!(
+        engine.current().unwrap().state_digest(),
+        dispatched.state_digest()
+    );
+
+    let expected = docket.settle(
+        &dispatched.issuance().unwrap().issuance,
+        KnownOutcomeV1::Success,
+    );
+    let CampaignRecoveryV1::Advanced(current) = engine.recover(&mut docket, NOW + 7).unwrap()
+    else {
+        panic!("expected direct settlement")
+    };
+    assert_eq!(current.prior_state_digest(), dispatched.state_digest());
+    assert_eq!(current.settlement(), Some(&expected));
+    assert_eq!(docket.accept_calls(), 1);
+}
+
+#[test]
+fn restart_after_dispatch_replaces_only_the_placeholder_then_allows_fresh_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("campaign.sqlite");
+    let mut docket = FakeDocket::default();
+    let dispatched = interrupted_dispatch(&directory, &mut docket);
+    let issuance = &dispatched.issuance().unwrap().issuance;
+    let mut engine = CampaignEngineV1::open(&database).unwrap();
+    let CampaignRecoveryV1::Advanced(pending) = engine.recover(&mut docket, NOW + 6).unwrap()
+    else {
+        panic!("expected explicit reconciliation")
+    };
+    assert_eq!(
+        pending.program_counter(),
+        ProgramCounterV1::ReconciliationRequired
+    );
+    assert!(engine.dispatch(&mut docket, NOW + 7).is_err());
+    drop(engine);
+
+    let expected = docket.make_indeterminate(issuance);
+    let mut wrong = expected.clone();
+    wrong.attempt = DocketAttemptRefV1::from_digest(digest("another-attempt"));
+    assert!(GovernedLoopKernelV1::require_reconciliation(&pending, wrong).is_err());
+    let mut engine = CampaignEngineV1::open(&database).unwrap();
+    let CampaignRecoveryV1::Advanced(unknown) = engine.recover(&mut docket, NOW + 8).unwrap()
+    else {
+        panic!("expected Docket evidence")
+    };
+    assert_eq!(unknown.prior_state_digest(), pending.state_digest());
+    assert_eq!(unknown.ag_spend(), dispatched.ag_spend());
+    assert_eq!(unknown.issuance(), dispatched.issuance());
+    assert_eq!(unknown.docket_custody(), dispatched.docket_custody());
+    assert_eq!(unknown.indeterminate(), Some(&expected));
+    drop(engine);
+
+    let mut engine = CampaignEngineV1::open(&database).unwrap();
+    assert_eq!(
+        engine.recover(&mut docket, NOW + 9).unwrap(),
+        CampaignRecoveryV1::Advanced(unknown.clone())
+    );
+    assert!(engine.dispatch(&mut docket, NOW + 10).is_err());
+    assert!(
+        engine
+            .open_continuation(occurrence(2), digest("work-2"), NOW + 11)
+            .is_err()
+    );
+    let settlement = docket.settle(issuance, KnownOutcomeV1::Success);
+    let CampaignRecoveryV1::Advanced(settled) = engine.recover(&mut docket, NOW + 12).unwrap()
+    else {
+        panic!("expected reconciled settlement")
+    };
+    assert_eq!(settled.prior_state_digest(), unknown.state_digest());
+    assert_eq!(settled.settlement(), Some(&settlement));
+    assert_eq!(docket.accept_calls(), 1);
+    let replay = engine.replay().unwrap();
+    assert_eq!(
+        (replay.ag_spends, replay.docket_attempts, replay.settlements),
+        (1, 1, 1)
+    );
+
+    engine
+        .open_continuation(occurrence(2), digest("work-2"), NOW + 13)
+        .unwrap();
+    let mut observation = ObservationBoundary::current(clean_basis());
+    engine
+        .record_proposal(
+            ObservationRefV1::from_digest(digest("observation-2")),
+            proposal("work-2"),
+            ProposalClassV1::Successor,
+            &mut observation,
+            OBSERVATION_RESOLVER_ID,
+            NOW + 14,
+        )
+        .unwrap();
+    authorize_proposal(
+        &mut engine,
+        &mut observation,
+        &mut StandingBoundary::current(),
+        NOW + 15,
+    );
+    let next = engine.dispatch(&mut docket, NOW + 18).unwrap();
+    assert_ne!(next.ag_spend(), dispatched.ag_spend());
+    let fresh = &next.issuance().unwrap().issuance;
+    assert_ne!(fresh, issuance);
+    docket.settle(fresh, KnownOutcomeV1::Success);
+    let DocketProgressV1::Settled(done) = engine.poll_docket(&mut docket, NOW + 19).unwrap() else {
+        panic!("fresh work must settle")
+    };
+    assert_eq!(done.settlement().unwrap().outcome, KnownOutcomeV1::Success);
+    assert_eq!(docket.accept_calls(), 2);
+    let replay = engine.replay().unwrap();
+    assert_eq!(
+        (replay.ag_spends, replay.docket_attempts, replay.settlements),
+        (2, 2, 2)
+    );
 }
 
 #[test]

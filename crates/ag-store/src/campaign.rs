@@ -207,7 +207,7 @@ pub enum CampaignTransitionKindV1 {
     DocketCustodyAccepted,
     /// Known settlement recorded.
     SettlementRecorded,
-    /// Indeterminate attempt entered reconciliation.
+    /// Docket indeterminacy entered reconciliation or replaced a recovery placeholder.
     ReconciliationRequired,
     /// Read-only reconciliation produced exact settlement.
     ReconciledSettlement,
@@ -1430,8 +1430,17 @@ fn validate_transition_kind(
         }
         K::DocketCustodyAccepted => pair == (P::AuthorizationConsumed, P::Dispatched),
         K::SettlementRecorded => pair == (P::Dispatched, P::SettledObservationRequired),
-        K::ReconciliationRequired | K::RecoveryReconciliation => {
-            pair == (P::Dispatched, P::ReconciliationRequired)
+        K::ReconciliationRequired => {
+            matches!(
+                pair,
+                (
+                    P::Dispatched | P::ReconciliationRequired,
+                    P::ReconciliationRequired
+                )
+            ) && !target.has_recovery_placeholder()
+        }
+        K::RecoveryReconciliation => {
+            pair == (P::Dispatched, P::ReconciliationRequired) && target.has_recovery_placeholder()
         }
         K::ReconciledSettlement => {
             pair == (P::ReconciliationRequired, P::SettledObservationRequired)

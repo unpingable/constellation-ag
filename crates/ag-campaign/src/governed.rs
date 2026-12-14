@@ -1152,6 +1152,24 @@ pub struct IndeterminateOutcomeV1 {
     pub evidence: Digest,
 }
 
+impl IndeterminateOutcomeV1 {
+    fn recovery_placeholder(dispatch: &DispatchBasisV1, dispatched_digest: &Digest) -> Self {
+        let attempt = &dispatch.custody.attempt;
+        Self {
+            issuance: dispatch.authorized.issuance.issuance.clone(),
+            attempt: attempt.clone(),
+            reconciliation: ReconciliationRefV1::from_digest(digest_value(
+                "ag.governed-loop.recovery-reconciliation/v1",
+                &(dispatched_digest, attempt),
+            )),
+            evidence: digest_value(
+                "ag.governed-loop.recovery-ambiguity/v1",
+                &(dispatched_digest, attempt),
+            ),
+        }
+    }
+}
+
 /// State requiring exact read-only reconciliation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2182,6 +2200,17 @@ impl GovernedLoopKernelV1 {
             }
             (
                 OccurrenceStateV1::ReconciliationRequired(from),
+                OccurrenceStateV1::ReconciliationRequired(to),
+            ) if same_key
+                && from.dispatch == to.dispatch
+                && source.has_recovery_placeholder()
+                && from.indeterminate != to.indeterminate
+                && !target.has_recovery_placeholder() =>
+            {
+                validate_indeterminate(&to.indeterminate, &to.dispatch)
+            }
+            (
+                OccurrenceStateV1::ReconciliationRequired(from),
                 OccurrenceStateV1::SettledObservationRequired(to),
             ) if same_key && from.dispatch == to.dispatch => {
                 validate_settlement(&to.settlement, &to.dispatch)
@@ -2501,22 +2530,23 @@ impl GovernedLoopKernelV1 {
         Ok(next)
     }
 
-    /// Records an indeterminate outcome and closes every repeat/continuation path.
+    /// Records indeterminacy at dispatch or replaces an AG recovery placeholder
+    /// with Docket evidence. Neither transition reopens dispatch or continuation.
     pub fn require_reconciliation(
         current: &OccurrenceSnapshotV1,
         indeterminate: IndeterminateOutcomeV1,
     ) -> Result<OccurrenceSnapshotV1, KernelErrorV1> {
-        current.validate_integrity()?;
-        let OccurrenceStateV1::Dispatched(dispatched) = current.state() else {
-            return Err(illegal(current, "require_reconciliation"));
+        let dispatch = match current.state() {
+            OccurrenceStateV1::Dispatched(dispatched) => &dispatched.0,
+            OccurrenceStateV1::ReconciliationRequired(pending) => &pending.dispatch,
+            _ => return Err(illegal(current, "require_reconciliation")),
         };
-        validate_indeterminate(&indeterminate, &dispatched.0)?;
         let state = OccurrenceStateV1::ReconciliationRequired(ReconciliationRequiredV1 {
-            dispatch: dispatched.0.clone(),
+            dispatch: dispatch.clone(),
             indeterminate,
         });
         let next = successor_snapshot(current, state);
-        next.validate_integrity()?;
+        Self::validate_successor(current, &next)?;
         Ok(next)
     }
 
@@ -2527,19 +2557,8 @@ impl GovernedLoopKernelV1 {
         let OccurrenceStateV1::Dispatched(dispatched) = current.state() else {
             return Err(illegal(current, "recover_dispatched"));
         };
-        let attempt = &dispatched.0.custody.attempt;
-        let indeterminate = IndeterminateOutcomeV1 {
-            issuance: dispatched.0.authorized.issuance.issuance.clone(),
-            attempt: attempt.clone(),
-            reconciliation: ReconciliationRefV1::from_digest(digest_value(
-                "ag.governed-loop.recovery-reconciliation/v1",
-                &(current.state_digest(), attempt),
-            )),
-            evidence: digest_value(
-                "ag.governed-loop.recovery-ambiguity/v1",
-                &(current.state_digest(), attempt),
-            ),
-        };
+        let indeterminate =
+            IndeterminateOutcomeV1::recovery_placeholder(&dispatched.0, current.state_digest());
         Self::require_reconciliation(current, indeterminate)
     }
 
@@ -3085,6 +3104,20 @@ impl OccurrenceSnapshotV1 {
             OccurrenceStateV1::ReconciliationRequired(value) => Some(&value.indeterminate),
             _ => None,
         }
+    }
+
+    /// Recognizes the exact AG placeholder, including in journals written before
+    /// recovery queried Docket first. Both digests bind the original dispatch.
+    #[must_use]
+    pub fn has_recovery_placeholder(&self) -> bool {
+        let OccurrenceStateV1::ReconciliationRequired(pending) = self.state() else {
+            return false;
+        };
+        pending.indeterminate
+            == IndeterminateOutcomeV1::recovery_placeholder(
+                &pending.dispatch,
+                self.prior_state_digest(),
+            )
     }
 
     /// Returns the prior occurrence basis for a not-yet-proposed continuation.

@@ -1787,42 +1787,13 @@ impl CampaignEngineV1 {
                     }
                 }
             }
-            ProgramCounterV1::Dispatched => {
-                let reconciling = GovernedLoopKernelV1::recover_dispatched(&current)?;
-                self.store.commit(
-                    &current,
-                    &reconciling,
-                    CampaignTransitionKindV1::RecoveryReconciliation,
-                    now_unix_ms,
-                )?;
-                let custody = reconciling
-                    .docket_custody()
-                    .cloned()
-                    .ok_or(CampaignEngineErrorV1::DocketResponse)?;
-                let response = docket.reconcile_attempt(&custody)?;
-                match self.apply_docket_progress(&reconciling, response, now_unix_ms)? {
-                    DocketProgressV1::Pending | DocketProgressV1::ReconciliationRequired(_) => {
-                        Ok(CampaignRecoveryV1::Advanced(self.store.current()?))
-                    }
-                    DocketProgressV1::Settled(snapshot) => {
-                        Ok(CampaignRecoveryV1::Advanced(snapshot))
-                    }
-                }
-            }
-            ProgramCounterV1::ReconciliationRequired => {
+            ProgramCounterV1::Dispatched | ProgramCounterV1::ReconciliationRequired => {
                 let custody = current
                     .docket_custody()
-                    .cloned()
                     .ok_or(CampaignEngineErrorV1::DocketResponse)?;
-                let response = docket.reconcile_attempt(&custody)?;
-                match self.apply_docket_progress(&current, response, now_unix_ms)? {
-                    DocketProgressV1::Pending | DocketProgressV1::ReconciliationRequired(_) => {
-                        Ok(CampaignRecoveryV1::Advanced(self.store.current()?))
-                    }
-                    DocketProgressV1::Settled(snapshot) => {
-                        Ok(CampaignRecoveryV1::Advanced(snapshot))
-                    }
-                }
+                let response = docket.reconcile_attempt(custody)?;
+                let advanced = self.apply_recovered_attempt(&current, response, now_unix_ms)?;
+                Ok(CampaignRecoveryV1::Advanced(advanced))
             }
             _ => Ok(CampaignRecoveryV1::ExternalRevalidation(
                 GovernedLoopKernelV1::recovery_requirement(&current),
@@ -1836,62 +1807,45 @@ impl CampaignEngineV1 {
         response: DocketIssuanceReconciliationV1,
         now_unix_ms: u64,
     ) -> Result<OccurrenceSnapshotV1, CampaignEngineErrorV1> {
-        let (custody, after) = match response {
-            DocketIssuanceReconciliationV1::Accepted(custody) => (custody, None),
-            DocketIssuanceReconciliationV1::Settled {
-                custody,
-                settlement,
-            } => (custody, Some(Ok(settlement))),
-            DocketIssuanceReconciliationV1::Indeterminate {
-                custody,
-                indeterminate,
-            } => (custody, Some(Err(indeterminate))),
+        let custody = match &response {
+            DocketIssuanceReconciliationV1::Accepted(custody)
+            | DocketIssuanceReconciliationV1::Settled { custody, .. }
+            | DocketIssuanceReconciliationV1::Indeterminate { custody, .. } => custody,
             DocketIssuanceReconciliationV1::NotAccepted => {
                 return Err(CampaignEngineErrorV1::DocketResponse);
             }
         };
-        let dispatched = GovernedLoopKernelV1::accept_docket_custody(current, custody)?;
+        let dispatched = GovernedLoopKernelV1::accept_docket_custody(current, custody.clone())?;
         self.store.commit(
             current,
             &dispatched,
             CampaignTransitionKindV1::DocketCustodyAccepted,
             now_unix_ms,
         )?;
-        match after {
-            None => {
-                // This path is recovery after process loss.  Custody is known,
-                // but its effect outcome is not, so the recovered PC must be
-                // explicit reconciliation rather than ordinary dispatch.
-                let reconciling = GovernedLoopKernelV1::recover_dispatched(&dispatched)?;
+        self.apply_recovered_attempt(&dispatched, response, now_unix_ms)
+    }
+
+    fn apply_recovered_attempt(
+        &mut self,
+        current: &OccurrenceSnapshotV1,
+        response: DocketIssuanceReconciliationV1,
+        now_unix_ms: u64,
+    ) -> Result<OccurrenceSnapshotV1, CampaignEngineErrorV1> {
+        match self.apply_docket_progress(current, response, now_unix_ms)? {
+            // Only an exact Accepted response to a recovered dispatch lacks
+            // outcome evidence. Ordinary polling leaves that dispatch pending.
+            DocketProgressV1::Pending => {
+                let reconciling = GovernedLoopKernelV1::recover_dispatched(current)?;
                 self.store.commit(
-                    &dispatched,
+                    current,
                     &reconciling,
                     CampaignTransitionKindV1::RecoveryReconciliation,
                     now_unix_ms,
                 )?;
                 Ok(reconciling)
             }
-            Some(Ok(settlement)) => {
-                let settled = GovernedLoopKernelV1::record_settlement(&dispatched, settlement)?;
-                self.store.commit(
-                    &dispatched,
-                    &settled,
-                    CampaignTransitionKindV1::SettlementRecorded,
-                    now_unix_ms,
-                )?;
-                Ok(settled)
-            }
-            Some(Err(indeterminate)) => {
-                let reconciling =
-                    GovernedLoopKernelV1::require_reconciliation(&dispatched, indeterminate)?;
-                self.store.commit(
-                    &dispatched,
-                    &reconciling,
-                    CampaignTransitionKindV1::ReconciliationRequired,
-                    now_unix_ms,
-                )?;
-                Ok(reconciling)
-            }
+            DocketProgressV1::ReconciliationRequired(_) => Ok(self.store.current()?),
+            DocketProgressV1::Settled(snapshot) => Ok(snapshot),
         }
     }
 
@@ -1959,12 +1913,13 @@ impl CampaignEngineV1 {
                 if current.docket_custody() != Some(&custody) {
                     return Err(CampaignEngineErrorV1::DocketResponse);
                 }
-                if current.program_counter() == ProgramCounterV1::ReconciliationRequired {
-                    return if current.indeterminate() == Some(&indeterminate) {
-                        Ok(DocketProgressV1::ReconciliationRequired(current.clone()))
-                    } else {
-                        Err(CampaignEngineErrorV1::DocketResponse)
-                    };
+                if let Some(recorded) = current.indeterminate() {
+                    if recorded == &indeterminate {
+                        return Ok(DocketProgressV1::ReconciliationRequired(current.clone()));
+                    }
+                    if !current.has_recovery_placeholder() {
+                        return Err(CampaignEngineErrorV1::DocketResponse);
+                    }
                 }
                 let successor =
                     GovernedLoopKernelV1::require_reconciliation(current, indeterminate)?;
