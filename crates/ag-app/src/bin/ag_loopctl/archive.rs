@@ -1,9 +1,9 @@
 //! The live directory also contains other campaigns' archives and operator
 //! files. Rename only inventoried files. The main DB rename retires the
 //! campaign. No successful response until all sidecars are durable too.
+//! The disposition and its directory entry are durable before any rename.
 use super::{
     decode_profile, inspect_indeterminate_systemd, load_effect_executor_systemd_plan, now_unix_ms,
-    write_exact_file,
 };
 use ag_primitives::{Digest, JcsDocument};
 use ag_protocol::strict_json_from_slice;
@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,6 +30,46 @@ pub(super) struct Request {
     work: Digest,
     reason: String,
     observed_unit_state: String,
+}
+
+/// Test-only crash points. With `archive-fault-injection`, abort without
+/// unwinding at the step named in `AG_ARCHIVE_FAULT`.
+#[cfg(feature = "archive-fault-injection")]
+fn crash_point(step: &str) {
+    if std::env::var_os("AG_ARCHIVE_FAULT").is_some_and(|named| named == step) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(feature = "archive-fault-injection"))]
+fn crash_point(_: &str) {}
+
+const DISPOSITION: &str = "ag-disposition.json";
+const DISPOSITION_TEMP: &str = ".ag-disposition.json.tmp";
+
+// Publish by rename, never by hard link: an interrupted publication must
+// not leave the disposition with a second link that a retry would refuse.
+fn write_disposition(dest_dir: &File, target: &Path, bytes: &[u8]) -> Result<()> {
+    let temporary = target.join(DISPOSITION_TEMP);
+    if existing(&temporary)? {
+        fs::remove_file(&temporary)?; // Never published.
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    rustix::fs::renameat_with(
+        dest_dir,
+        DISPOSITION_TEMP,
+        dest_dir,
+        DISPOSITION,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    Ok(())
 }
 
 fn directory(path: &Path) -> Result<File> {
@@ -165,7 +206,7 @@ pub(super) fn retire(
     let live_dir = directory(parent)?;
     let container = parent.join("archive");
     let target = container.join(request.campaign.as_str());
-    let disposition = target.join("ag-disposition.json");
+    let disposition = target.join(DISPOSITION);
     let archived = target.join(name);
     let mut dest_dir = target
         .try_exists()?
@@ -249,14 +290,24 @@ pub(super) fn retire(
         if dest_dir.is_none() {
             dest_dir = Some(directory(&target)?);
         }
-        live_dir.sync_all()?;
-        File::open(container)?.sync_all()?;
-        write_exact_file(
-            &disposition,
+        write_disposition(
+            dest_dir.as_ref().context("missing archive directory")?,
+            &target,
             JcsDocument::canonicalize(&evidence)?.as_bytes(),
         )?;
     }
     let dest_dir = dest_dir.context("missing archive directory")?;
+    crash_point("disposition");
+    // Make the disposition, its directory entry and the archive path durable
+    // before the first rename, including when a retry finds a disposition
+    // published just before a crash.
+    File::open(&disposition)?.sync_all()?;
+    dest_dir.sync_all()?;
+    File::open(&container)?.sync_all()?;
+    live_dir.sync_all()?;
+    // Docket's inspector ran outside this process. Retire only while the
+    // executor locks still cover the current attempt store and lock paths.
+    inspection.revalidate().map_err(anyhow::Error::msg)?;
     // BTreeMap puts the main DB before its suffixed sidecars. Re-sync
     // already moved entries too, in case the crash preceded directory sync.
     for file in files.keys() {
@@ -269,6 +320,7 @@ pub(super) fn retire(
                 file,
                 rustix::fs::RenameFlags::NOREPLACE,
             )?;
+            crash_point(&format!("rename:{file}"));
         }
         dest_dir.sync_all()?;
         live_dir.sync_all()?;

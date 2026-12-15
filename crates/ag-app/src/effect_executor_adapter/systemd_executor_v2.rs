@@ -654,7 +654,7 @@ impl ExecutionLockV2 {
         Ok(Some(lock))
     }
 
-    fn validate_current_paths(&self) -> Result<(), String> {
+    pub(super) fn validate_current_paths(&self) -> Result<(), String> {
         validate_path_identity(
             &self.lock_path,
             self.lock_identity,
@@ -995,7 +995,7 @@ pub(super) fn inspect_indeterminate_attempt(
     Ok(super::IndeterminateInspection {
         executor: outcome,
         executor_receipt: serde_json::from_slice(body).map_err(|error| error.to_string())?,
-        _lock: lock,
+        lock,
     })
 }
 

@@ -14,6 +14,9 @@ path = "src/lib.rs"
 [features]
 worker-fixture = []
 systemd-dbus = ["dep:async-io", "dep:futures-util", "dep:zbus"]
+# Test-only: abort `ag-loopctl archive-indeterminate` at a step named in
+# AG_ARCHIVE_FAULT. Never enabled by release builds.
+archive-fault-injection = []
 
 [[bin]]
 name = "agd"

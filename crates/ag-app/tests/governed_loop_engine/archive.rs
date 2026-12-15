@@ -20,6 +20,12 @@ fn profile(root: &Path) -> (Vec<u8>, AgIssuanceSignerV1) {
 set -eu
 [ "$1 $2 $3" = 'governed-loop inspect --state' ]
 cat "$4/inspection.json"
+if [ -f "$4/replace" ]; then
+  # Replace an executor pathname after the inspection was emitted.
+  path="$4/$(cat "$4/replace")"
+  cp "$path" "$path.new"
+  mv "$path.new" "$path"
+fi
 if [ -f "$4/race" ]; then
   python3 - "$4" <<'RACE'
 import fcntl, os, pathlib, sqlite3, sys
@@ -265,7 +271,7 @@ fn assert_both_unknowns(root: &Path, report: &Value, inspection: &Value) {
 }
 
 #[test]
-#[ignore = "root CLI, run in a disposable user namespace with unshare -Ur"]
+#[ignore = "root CLI, run as uid 0 in a disposable user namespace"]
 fn archive_retains_distinct_unknowns_for_one_bound_attempt() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -339,7 +345,7 @@ fn success(out: &Output) -> Value {
 }
 
 #[test]
-#[ignore = "root CLI, run in a disposable user namespace with unshare -Ur"]
+#[ignore = "root CLI, run as uid 0 in a disposable user namespace"]
 fn archive_fences_recovery_settlement_and_wal() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -388,7 +394,7 @@ fn archive_fences_recovery_settlement_and_wal() {
 }
 
 #[test]
-#[ignore = "root CLI, run in a disposable user namespace with unshare -Ur"]
+#[ignore = "root CLI, run as uid 0 in a disposable user namespace"]
 fn archive_resumes_every_file_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -408,9 +414,9 @@ fn archive_resumes_every_file_boundary() {
     let target = Path::new(first["evidence"]["archive"].as_str().unwrap());
     let mut wrong = req.clone();
     wrong["reason"] = json!("different");
-    // Reconstruct the exact durable cuts after disposition, DB, each
-    // sidecar, and the previously broken sidecar-before-main layout.
-    for moved in [0, 1, 3, 7, 2, 6] {
+    // Every placement of the three files once the disposition is durable,
+    // including sidecar-before-main layouts.
+    for moved in 0..8 {
         for (index, file) in files.iter().enumerate() {
             if moved & (1 << index) == 0 {
                 fs::rename(target.join(file), root.join(file)).unwrap();
@@ -430,4 +436,102 @@ fn archive_resumes_every_file_boundary() {
     fs::rename(target.join(files[0]), root.join(files[0])).unwrap();
     fs::remove_file(target.join("ag-disposition.json")).unwrap();
     assert_refused(&archive(root, &req), "partial archive");
+}
+
+fn ledgers(root: &Path) {
+    rusqlite::Connection::open(root.join("campaign.sqlite.intervention-receipts"))
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE receipts(value TEXT)")
+        .unwrap();
+    fs::write(
+        root.join("campaign.sqlite.intervention-submissions.lock"),
+        "",
+    )
+    .unwrap();
+}
+
+#[test]
+fn inspection_refuses_executor_path_replacement_after_docket() {
+    for replaced in ["attempts.sqlite", "attempts.sqlite.systemd-execution-lock"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fixture(root, true);
+        fs::write(root.join("replace"), replaced).unwrap();
+        let out = command(root, "inspect-indeterminate").output().unwrap();
+        assert_refused(&out, "identity-substitution");
+    }
+}
+
+#[test]
+#[ignore = "root CLI, run as uid 0 in a disposable user namespace"]
+fn archive_refuses_executor_path_replacement_before_retirement() {
+    for replaced in ["attempts.sqlite", "attempts.sqlite.systemd-execution-lock"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let req = request(&fixture(root, true));
+        fs::write(root.join("replace"), replaced).unwrap();
+        assert_refused(&archive(root, &req), "identity-substitution");
+        assert!(root.join("campaign.sqlite").is_file());
+        assert!(
+            !root
+                .join("archive")
+                .join(req["campaign"].as_str().unwrap())
+                .join("campaign.sqlite")
+                .exists()
+        );
+    }
+}
+
+/// Abort the root CLI at each named step (feature `archive-fault-injection`),
+/// then require the identical request to finish from what remains on disk.
+#[cfg(feature = "archive-fault-injection")]
+#[test]
+#[ignore = "root CLI, run as uid 0 in a disposable user namespace"]
+fn archive_recovers_from_a_crash_after_disposition_and_each_rename() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let files = [
+        "campaign.sqlite",
+        "campaign.sqlite.intervention-receipts",
+        "campaign.sqlite.intervention-submissions.lock",
+    ];
+    let steps = ["disposition"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(files.iter().map(|file| format!("rename:{file}")));
+    for (crashed, step) in steps.enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let req = request(&fixture(root, true));
+        ledgers(root);
+        let out = command(root, "archive-indeterminate")
+            .arg("--request")
+            .arg(req.to_string())
+            .env("AG_ARCHIVE_FAULT", &step)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGABRT),
+            "{step}: {:?} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let target = root.join("archive").join(req["campaign"].as_str().unwrap());
+        let saved: Value =
+            serde_json::from_slice(&fs::read(target.join("ag-disposition.json")).unwrap()).unwrap();
+        for (index, file) in files.iter().enumerate() {
+            assert_eq!(target.join(file).exists(), index < crashed, "{step} {file}");
+            assert_eq!(root.join(file).exists(), index >= crashed, "{step} {file}");
+        }
+        let mut wrong = req.clone();
+        wrong["reason"] = json!("different");
+        assert_refused(&archive(root, &wrong), "differs from original");
+        let result = success(&archive(root, &req));
+        assert_eq!(result["evidence"], saved, "{step}");
+        assert_eq!(success(&archive(root, &req)), result);
+        for file in files {
+            assert!(!root.join(file).exists());
+            assert!(target.join(file).is_file());
+        }
+    }
 }

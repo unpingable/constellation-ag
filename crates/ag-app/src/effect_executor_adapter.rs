@@ -1040,7 +1040,20 @@ pub struct IndeterminateInspection {
     pub executor: EffectExecutorOutcomeV1,
     /// Complete canonical receipt read under the same executor locks.
     pub executor_receipt: serde_json::Value,
-    _lock: systemd_executor_v2::ExecutionLockV2,
+    lock: systemd_executor_v2::ExecutionLockV2,
+}
+
+impl IndeterminateInspection {
+    /// Refuses if the executor attempt store or its lock pathname no longer
+    /// names the inode these locks hold. A replacement would let another
+    /// executor lock the new file while this fence holds the old one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the executor's substitution error.
+    pub fn revalidate(&self) -> Result<(), String> {
+        self.lock.validate_current_paths()
+    }
 }
 
 /// Inspect the exact C1 attempt without executing or reconciling anything.
@@ -1136,6 +1149,8 @@ pub fn inspect_indeterminate_systemd(
     {
         return Err("indeterminate attempt binding or reconciliation mismatch".to_owned());
     }
+    // The external Docket inspection ran while these locks were held.
+    inspection.revalidate()?;
     Ok(inspection)
 }
 

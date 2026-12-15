@@ -100,15 +100,19 @@ AG reserves the campaign directory exclusively. Ordinary engines take a
 shared lock for their entire lifetime, including time spent waiting for
 Docket during recovery. AG also reserves the SQLite writer slot on Docket's
 local `state.sqlite` before inspection and holds the systemd executor's
-path and store locks through retirement. This blocks a concurrent settlement
-commit and new mechanics. The terminal receipt is immutable, so delayed
+path and store locks through retirement. After Docket's inspector returns
+and again immediately before the first rename, AG refuses if either executor
+pathname no longer names the locked inode. This blocks a concurrent
+settlement commit and new mechanics. The terminal receipt is immutable, so delayed
 ordinary reconciliation cannot produce a known outcome. AG rolls
 back the empty Docket transaction. Use the matching local AG and Docket
 versions and retain the genesis-pinned programs and key material.
 
 The live directory contains other files and earlier archives. AG checkpoints
 the campaign and intervention ledger, writes private `ag-disposition.json`
-under `archive/<campaign>/`, then retires the main database by atomic rename.
+under `archive/<campaign>/` with the SHA-256 of each file under `files`, and
+syncs that file and its directory. Only then does it retire the main database
+by atomic rename.
 It moves only inventoried sidecars and syncs both directories before reporting
 success. A retry checks the original request, replay, Docket and executor
 evidence, and every file digest across both locations. A conflicting or
