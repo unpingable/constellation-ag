@@ -193,6 +193,20 @@ fn profile_seal_reopen_inspect_and_missing_custody_fail_closed() {
         inspected["runtime_profile"]["digest"],
         seal["profile_digest"]
     );
+    let refused = invoke(&args(&[
+        "inspect-indeterminate",
+        "--docket",
+        &command.display().to_string(),
+        "--docket-state",
+        &state.join("docket").display().to_string(),
+        "--database",
+        &database.display().to_string(),
+        "--executor-plan",
+        &executor_config.display().to_string(),
+    ]));
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("campaign is not indeterminate"), "{error}");
     let _ = value(&invoke(&args(&[
         "status",
         "--database",

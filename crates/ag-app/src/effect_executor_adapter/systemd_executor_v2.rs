@@ -8,22 +8,22 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ag_effect::executor::{
-    DocketEffectExecutionReceiptV1, EffectSuccessV1, ExecutionFailureCodeV1, ExecutionFailureV1,
-    ExecutionIndeterminateCodeV1, ExecutionIndeterminateV1, ExecutionOutcomeV1, ExecutionPhaseV1,
-    DOCKET_EXECUTION_RECEIPT_SCHEMA_V1,
-};
 use ag_effect::CanonicalEffectV1;
 use ag_effect::SystemdUnitActionV1;
+use ag_effect::executor::{
+    DOCKET_EXECUTION_RECEIPT_SCHEMA_V1, DocketEffectExecutionReceiptV1, EffectSuccessV1,
+    ExecutionFailureCodeV1, ExecutionFailureV1, ExecutionIndeterminateCodeV1,
+    ExecutionIndeterminateV1, ExecutionOutcomeV1, ExecutionPhaseV1,
+};
 use ag_primitives::{Digest, JcsDocument};
-use rusqlite::{params, OptionalExtension as _, TransactionBehavior};
-use rustix::fs::{flock, FlockOperation};
+use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    checkpoint, read_attempt, validate_systemd_evidence_guards, AttemptRecordV1,
-    EffectAttemptStoreV1, EffectExecutorDispatchV1, EffectExecutorOutcomeClassV1,
-    EffectExecutorOutcomeV1, EffectFilePolicyV1,
+    AttemptRecordV1, EffectAttemptStoreV1, EffectExecutorDispatchV1, EffectExecutorOutcomeClassV1,
+    EffectExecutorOutcomeV1, EffectFilePolicyV1, checkpoint, read_attempt,
+    validate_systemd_evidence_guards,
 };
 #[cfg(test)]
 use super::{SYSTEMD_EVIDENCE_DELETE_TRIGGER_SQL, SYSTEMD_EVIDENCE_UPDATE_TRIGGER_SQL};
@@ -968,15 +968,37 @@ fn reject_audit_store_wal(store_cut: &Path) -> Result<(), String> {
     }
 }
 
-/// Reopen exact canonical D-Bus evidence without invoking mechanics.
-///
-/// # Errors
-///
-/// Refuses missing, substituted, oversized, or disagreeing retained evidence.
-pub fn reopen_systemd_dbus_evidence(
+// A transport failure or a busy executor can also leave Docket
+// indeterminate. Only immutable terminal unknown evidence rules out
+// reconciliation from a retained success or failure. Never finish a
+// reservation here, even if its executor appears to have died.
+pub(super) fn inspect_indeterminate_attempt(
     plan: &EffectExecutorSystemdPlanV2,
     dispatch: &EffectExecutorDispatchV1,
-) -> Result<Vec<u8>, String> {
+) -> Result<EffectExecutorOutcomeV1, String> {
+    validate_dispatch(plan, dispatch)?;
+    ExecutionLockV2::validate_existing(&plan.attempt_store)?;
+    let lock =
+        ExecutionLockV2::acquire(&plan.attempt_store, 0)?.ok_or("systemd_attempt_in_progress")?;
+    let (_, _, outcome) = read_terminal_attempt(plan, dispatch)?;
+    lock.validate_current_paths()?;
+    if outcome.outcome != EffectExecutorOutcomeClassV1::Indeterminate {
+        return Err("retained mechanics receipt can settle the attempt".to_owned());
+    }
+    Ok(outcome)
+}
+
+fn read_terminal_attempt(
+    plan: &EffectExecutorSystemdPlanV2,
+    dispatch: &EffectExecutorDispatchV1,
+) -> Result<
+    (
+        rusqlite::Connection,
+        AttemptRecordV1,
+        EffectExecutorOutcomeV1,
+    ),
+    String,
+> {
     validate_dispatch(plan, dispatch)?;
     ExecutionLockV2::validate_existing(&plan.attempt_store)?;
     let connection = rusqlite::Connection::open_with_flags(
@@ -992,8 +1014,21 @@ pub fn reopen_systemd_dbus_evidence(
     if !record.matches(dispatch) {
         return Err("effect-executor-attempt-substitution".to_owned());
     }
-    let _ = outcome_v2_from_connection(&connection, &record, plan, dispatch)?
+    let outcome = outcome_v2_from_connection(&connection, &record, plan, dispatch)?
         .ok_or_else(|| "effect-executor-attempt-not-terminal".to_owned())?;
+    Ok((connection, record, outcome))
+}
+
+/// Reopen exact canonical D-Bus evidence without invoking mechanics.
+///
+/// # Errors
+///
+/// Refuses missing, substituted, oversized, or disagreeing retained evidence.
+pub fn reopen_systemd_dbus_evidence(
+    plan: &EffectExecutorSystemdPlanV2,
+    dispatch: &EffectExecutorDispatchV1,
+) -> Result<Vec<u8>, String> {
+    let (connection, record, _) = read_terminal_attempt(plan, dispatch)?;
     let body = record
         .receipt_body
         .as_deref()

@@ -1,14 +1,14 @@
 //! Deterministic qualification for V2 custody without contacting the system bus.
 
 use std::os::unix::fs::symlink;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ag_effect::TargetId;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
 use super::super::{
-    load_effect_executor_plan_any, LoadedEffectExecutorPlan, EFFECT_EXECUTOR_WORK_SCHEMA_V1,
+    EFFECT_EXECUTOR_WORK_SCHEMA_V1, LoadedEffectExecutorPlan, load_effect_executor_plan_any,
 };
 use super::*;
 
@@ -325,9 +325,11 @@ fn pathname_replacement_cannot_split_concurrent_writers_or_invoke_mechanics() {
     std::fs::rename(&plan.attempt_store, &replaced_store).unwrap();
     std::fs::File::create(&plan.attempt_store).unwrap();
 
-    assert!(ExecutionLockV2::acquire(&plan.attempt_store, 1)
-        .unwrap()
-        .is_none());
+    assert!(
+        ExecutionLockV2::acquire(&plan.attempt_store, 1)
+            .unwrap()
+            .is_none()
+    );
     drop(held);
     let Err(replacement_error) = ExecutionLockV2::acquire(&plan.attempt_store, 1) else {
         panic!("replacement store must refuse lock custody");
@@ -695,4 +697,46 @@ fn emit_systemd_schema_fixtures() {
         "AG_SYSTEMD_EVIDENCE={}",
         std::str::from_utf8(&evidence_raw).unwrap()
     );
+}
+
+#[test]
+fn archive_inspection_refuses_reconcilable_receipts_and_busy_or_unfinished_attempts() {
+    let (_dir, plan, dispatch) = fixture();
+    let (known, _) = run_script(&plan, &dispatch, success_observation());
+    assert!(inspect_indeterminate_attempt(&plan, &dispatch).is_err());
+    assert_eq!(
+        reconcile_systemd_effect_attempt(&plan, &dispatch).unwrap(),
+        known
+    );
+
+    let (_dir, plan, dispatch) = fixture();
+    let lock = ExecutionLockV2::acquire(&plan.attempt_store, 1)
+        .unwrap()
+        .unwrap();
+    let mut store = EffectAttemptStoreV1::open(&plan.attempt_store).unwrap();
+    assert!(matches!(
+        store.reserve_v2(&plan, &dispatch).unwrap(),
+        ReservationV2::Reserved
+    ));
+    drop(store);
+    drop(lock);
+    // Inspection must leave the recovery of a started reservation to reconciliation.
+    assert!(inspect_indeterminate_attempt(&plan, &dispatch).is_err());
+    let unknown = reconcile_systemd_effect_attempt(&plan, &dispatch).unwrap();
+    assert_eq!(unknown.outcome, EffectExecutorOutcomeClassV1::Indeterminate);
+    let held = ExecutionLockV2::acquire(&plan.attempt_store, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inspect_indeterminate_attempt(&plan, &dispatch).unwrap_err(),
+        "systemd_attempt_in_progress"
+    );
+    drop(held);
+    assert_eq!(
+        inspect_indeterminate_attempt(&plan, &dispatch).unwrap(),
+        unknown
+    );
+    let mut wrong = dispatch.clone();
+    wrong.marker = Digest::hash_bytes(b"another-marker");
+    assert!(inspect_indeterminate_attempt(&plan, &wrong).is_err());
 }

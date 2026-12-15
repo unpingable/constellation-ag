@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ag_app::effect_executor_adapter::{
-    EffectExecutorSystemdPlanV2, load_effect_executor_systemd_plan,
+    EffectExecutorSystemdPlanV2, inspect_indeterminate_systemd, load_effect_executor_systemd_plan,
 };
 use ag_app::governed_loop::{
     CampaignEngineErrorV1, CampaignEngineV1, EXACT_WORK_CATALOG_SCHEMA_V2, ExactPlanWitnessV1,
@@ -132,6 +132,17 @@ enum Command {
     Status {
         #[arg(long)]
         database: PathBuf,
+    },
+    /// Verify terminal systemd uncertainty against Docket without reconciliation.
+    InspectIndeterminate {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        docket: PathBuf,
+        #[arg(long)]
+        docket_state: PathBuf,
+        #[arg(long)]
+        executor_plan: PathBuf,
     },
     /// Deterministically replay and verify the authoritative store.
     Replay {
@@ -564,6 +575,31 @@ fn main() -> anyhow::Result<()> {
         Command::Status { database } => {
             let (engine, _) = open_bound(&database)?;
             write_exact(&engine.current()?)
+        }
+        Command::InspectIndeterminate {
+            database,
+            executor_plan,
+            docket,
+            docket_state,
+        } => {
+            let (engine, profile) = open_bound(&database)?;
+            let current = engine.current()?;
+            if current.indeterminate().is_none() {
+                bail!("campaign is not indeterminate");
+            }
+            if engine.replay()?.current_state_digest != *current.state_digest() {
+                bail!("operational snapshot state differs from deterministic replay");
+            }
+            if profile.docket.docket_program.path != docket
+                || profile.docket.state_directory != docket_state
+            {
+                bail!("Docket paths differ from the genesis profile");
+            }
+            let plan =
+                load_effect_executor_systemd_plan(&executor_plan).map_err(anyhow::Error::msg)?;
+            let executor = inspect_indeterminate_systemd(&current, &profile.docket, &plan)
+                .map_err(anyhow::Error::msg)?;
+            write_exact(&serde_json::json!({"current": current, "executor": executor}))
         }
         Command::Replay { database } => {
             let (engine, _) = open_bound(&database)?;

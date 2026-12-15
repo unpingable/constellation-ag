@@ -76,6 +76,20 @@ law is [`docs/governed-loop-c1.md`](docs/governed-loop-c1.md).
 Its minimal one-shot-process provisioning, restart matrix, custody assumptions,
 structured inspection surface, and honest physical-environment limits are in
 [`docs/governed-loop-deployment-qualification.md`](docs/governed-loop-deployment-qualification.md).
+
+For Monitor's enrolled systemd Start profile, `ag-loopctl
+inspect-indeterminate --database DB --executor-plan PLAN --docket DOCKET
+--docket-state DIR` checks the current occurrence against replay, the
+genesis-pinned Docket inspector and the locked executor store. It returns
+the current snapshot and an exact terminal indeterminate receipt. It
+refuses if the store is busy, a reservation is incomplete, evidence is
+missing or a retained receipt could settle the attempt. This command leaves
+reconciliation and campaign state unchanged. Root operators archive through
+`constellation-remediation-consumer --archive-indeterminate` with the
+campaign, attempt, reason and observed unit state as described in Monitor's
+`packaging/remediation/README.md`. That procedure also closes the consumer
+episode and keeps the original uncertainty.
+
 The loopback-only read interface is presented as **Phosphor-ng**, with the
 qualified Rust package/binary name `ag-operator-ui`. Its campaign/occurrence
 contract is in [`docs/operator-ui.md`](docs/operator-ui.md); it is a
