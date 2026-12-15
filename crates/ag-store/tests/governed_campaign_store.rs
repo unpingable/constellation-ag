@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier};
 
 use ag_campaign::CampaignId;
 use ag_campaign::governed::*;
-use ag_primitives::Digest;
+use ag_primitives::{Digest, JcsDocument};
 use ag_store::campaign::{
     CampaignStoreErrorV1, CampaignStoreV1, CampaignTransitionEvidenceV1, CampaignTransitionKindV1,
     RUNTIME_PROFILE_DIGEST_DOMAIN_V1,
@@ -186,7 +186,7 @@ fn settlement(dispatched: &OccurrenceSnapshotV1) -> DocketSettlementV1 {
     }
 }
 
-fn commit_normal_path(
+fn commit_through_dispatch(
     store: &mut CampaignStoreV1,
     start: &OccurrenceSnapshotV1,
 ) -> OccurrenceSnapshotV1 {
@@ -267,6 +267,14 @@ fn commit_normal_path(
             NOW + 1,
         )
         .unwrap();
+    dispatched
+}
+
+fn commit_normal_path(
+    store: &mut CampaignStoreV1,
+    start: &OccurrenceSnapshotV1,
+) -> OccurrenceSnapshotV1 {
+    let dispatched = commit_through_dispatch(store, start);
     let settled =
         GovernedLoopKernelV1::record_settlement(&dispatched, settlement(&dispatched)).unwrap();
     store
@@ -278,6 +286,107 @@ fn commit_normal_path(
         )
         .unwrap();
     settled
+}
+
+// Construct a decoded successor with a valid digest and predecessor so that
+// the store has to check the transition itself, independent of the producer.
+fn decoded_successor(
+    source: &OccurrenceSnapshotV1,
+    state: serde_json::Value,
+) -> OccurrenceSnapshotV1 {
+    let mut snapshot = serde_json::json!({
+        "prior_state_digest": source.state_digest(),
+        "state": state,
+    });
+    let input = JcsDocument::canonicalize(&snapshot).unwrap();
+    snapshot["state_digest"] = serde_json::json!(Digest::hash_domain(
+        "ag.governed-loop.state/v1",
+        input.as_bytes()
+    ));
+    let successor: OccurrenceSnapshotV1 = serde_json::from_value(snapshot).unwrap();
+    successor.validate_integrity().unwrap();
+    successor
+}
+
+#[test]
+fn reconciliation_refuses_replacing_real_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("campaign.sqlite");
+    let start = initial();
+    let mut store = CampaignStoreV1::create(&database, &start, NOW).unwrap();
+    let dispatched = commit_through_dispatch(&mut store, &start);
+    let custody = dispatched.docket_custody().unwrap();
+    let evidence = IndeterminateOutcomeV1 {
+        issuance: custody.issuance.clone(),
+        attempt: custody.attempt.clone(),
+        reconciliation: ReconciliationRefV1::from_digest(digest("reconciliation")),
+        evidence: digest("docket-evidence"),
+    };
+    let current = GovernedLoopKernelV1::require_reconciliation(&dispatched, evidence).unwrap();
+    let kind = CampaignTransitionKindV1::ReconciliationRequired;
+    store.commit(&dispatched, &current, kind, NOW + 2).unwrap();
+    let before = store.replay().unwrap();
+
+    let mut changed = serde_json::to_value(current.state()).unwrap();
+    changed["reconciliation_required"]["indeterminate"]["evidence"] =
+        serde_json::json!(digest("different-evidence"));
+    let replacement = decoded_successor(&current, changed);
+    assert_ne!(replacement.indeterminate(), current.indeterminate());
+    assert!(!replacement.has_recovery_placeholder());
+    store
+        .commit(&current, &replacement, kind, NOW + 3)
+        .unwrap_err();
+
+    drop(store);
+    let reopened = CampaignStoreV1::open(&database).unwrap();
+    assert_eq!(reopened.current().unwrap(), current);
+    assert_eq!(reopened.replay().unwrap(), before);
+}
+
+#[test]
+fn reconciliation_refuses_a_probe_as_placeholder_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("campaign.sqlite");
+    let start = initial();
+    let mut store = CampaignStoreV1::create(&database, &start, NOW).unwrap();
+    let dispatched = commit_through_dispatch(&mut store, &start);
+    let current = GovernedLoopKernelV1::recover_dispatched(&dispatched).unwrap();
+    store
+        .commit(
+            &dispatched,
+            &current,
+            CampaignTransitionKindV1::RecoveryReconciliation,
+            NOW + 2,
+        )
+        .unwrap();
+    let before = store.replay().unwrap();
+
+    // Keeping the old evidence but linking to a new predecessor makes the
+    // target fail placeholder recognition. Only the probe budget changed.
+    let mut changed = serde_json::to_value(current.state()).unwrap();
+    let dispatch = &mut changed["reconciliation_required"]["dispatch"];
+    dispatch["authorized"]["admitted"]["proposal"]["meta"]["budget"]["probes_used"] =
+        serde_json::json!(1);
+    let probe = decoded_successor(&current, changed);
+    assert!(!probe.has_recovery_placeholder());
+    assert_eq!(probe.indeterminate(), current.indeterminate());
+    assert!(matches!(
+        GovernedLoopKernelV1::validate_successor(&current, &probe),
+        Err(KernelErrorV1::IllegalTransition { .. })
+    ));
+    store
+        .commit(
+            &current,
+            &probe,
+            CampaignTransitionKindV1::ReconciliationRequired,
+            NOW + 3,
+        )
+        .unwrap_err();
+
+    drop(store);
+    let reopened = CampaignStoreV1::open(&database).unwrap();
+    assert_eq!(reopened.current().unwrap(), current);
+    assert_eq!(reopened.replay().unwrap(), before);
 }
 
 #[test]

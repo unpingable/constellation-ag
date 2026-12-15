@@ -296,6 +296,15 @@ pub enum ProgramCounterV1 {
     Completed,
 }
 
+impl ProgramCounterV1 {
+    const fn allows_probe(self) -> bool {
+        matches!(
+            self,
+            Self::ObservationRequired | Self::SettledObservationRequired
+        )
+    }
+}
+
 /// Durable bounded retry/probe/escalation accounting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2261,6 +2270,7 @@ impl GovernedLoopKernelV1 {
             }
             (from, to)
                 if same_key
+                    && from.program_counter().allows_probe()
                     && from.program_counter() == to.program_counter()
                     && validate_probe_successor(from, to) =>
             {
@@ -2642,10 +2652,7 @@ impl GovernedLoopKernelV1 {
         current: &OccurrenceSnapshotV1,
     ) -> Result<OccurrenceSnapshotV1, KernelErrorV1> {
         current.validate_integrity()?;
-        if !matches!(
-            current.program_counter(),
-            ProgramCounterV1::SettledObservationRequired | ProgramCounterV1::ObservationRequired
-        ) {
+        if !current.program_counter().allows_probe() {
             return Err(illegal(current, "note_probe"));
         }
         if !current.state.meta().budget.probe_available() {

@@ -1431,13 +1431,12 @@ fn validate_transition_kind(
         K::DocketCustodyAccepted => pair == (P::AuthorizationConsumed, P::Dispatched),
         K::SettlementRecorded => pair == (P::Dispatched, P::SettledObservationRequired),
         K::ReconciliationRequired => {
-            matches!(
-                pair,
-                (
-                    P::Dispatched | P::ReconciliationRequired,
-                    P::ReconciliationRequired
-                )
-            ) && !target.has_recovery_placeholder()
+            // On both write and replay, validate_successor also checks the
+            // exact dispatch and binds the new evidence to its issuance and attempt.
+            pair.1 == P::ReconciliationRequired
+                && (pair.0 == P::Dispatched || source.has_recovery_placeholder())
+                && !target.has_recovery_placeholder()
+                && source.indeterminate() != target.indeterminate()
         }
         K::RecoveryReconciliation => {
             pair == (P::Dispatched, P::ReconciliationRequired) && target.has_recovery_placeholder()
