@@ -1036,8 +1036,10 @@ fn inspect_docket(
 /// Keeps the same path and inode locks as execution and reconciliation
 /// until the caller has finished retiring the campaign.
 pub struct IndeterminateInspection {
-    /// Verified terminal receipt.
+    /// Verified terminal outcome, including the receipt digest.
     pub executor: EffectExecutorOutcomeV1,
+    /// Complete canonical receipt read under the same executor locks.
+    pub executor_receipt: serde_json::Value,
     _lock: systemd_executor_v2::ExecutionLockV2,
 }
 
@@ -1113,8 +1115,9 @@ pub fn inspect_indeterminate_systemd(
     {
         return Err("Docket does not confirm this indeterminate attempt".to_owned());
     }
-    // Docket projects an indeterminate executor receipt into the evidence
-    // field and hashes this exact tuple for the reconciliation reference.
+    // Docket keeps its first unknown, which can be a transport failure
+    // recorded before the executor recovered its reserved attempt. Verify
+    // that record against its own evidence, independently of the receipt.
     let outcome = &inspection.executor;
     let reconciliation = Digest::hash_domain(
         "docket.governed-loop.reconciliation/v1",
@@ -1122,17 +1125,16 @@ pub fn inspect_indeterminate_systemd(
             "{}:{}:{}",
             issuance.issuance.as_str(),
             outcome.attempt.as_str(),
-            outcome.receipt.as_str()
+            unknown.evidence.as_str()
         )
         .as_bytes(),
     );
     if unknown.issuance != issuance.issuance
         || unknown.attempt.as_digest() != &outcome.attempt
         || custody.executor_marker.as_digest() != &outcome.marker
-        || unknown.evidence != outcome.receipt
         || unknown.reconciliation.as_digest() != &reconciliation
     {
-        return Err("executor terminal unknown differs from AG/Docket".to_owned());
+        return Err("indeterminate attempt binding or reconciliation mismatch".to_owned());
     }
     Ok(inspection)
 }

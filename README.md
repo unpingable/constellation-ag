@@ -81,10 +81,13 @@ For Monitor's enrolled systemd Start profile, `ag-loopctl
 inspect-indeterminate --database DB --executor-plan PLAN --docket DOCKET
 --docket-state DIR` checks replay and the genesis-pinned Docket record using
 the same signed issuance, custody, plan and executor binding checks as
-execution. The terminal executor receipt must reproduce the exact AG and
-Docket unknown, including the evidence digest and reconciliation reference.
-A transport error followed by a different terminal unknown fails this check.
-Inspection alone provides no lasting fence.
+execution. AG and Docket must agree on the first indeterminate record,
+including its evidence digest and reconciliation reference. Docket may
+retain a transport failure even after the executor recovers a reservation
+and records a different terminal unknown. Both qualify together only for
+the same attempt and marker, with no Docket settlement and a verified
+indeterminate executor receipt. Missing receipts, open reservations and
+known outcomes block archival. Inspection alone provides no lasting fence.
 
 Root operators use `constellation-remediation-consumer --archive-indeterminate`
 as described in Monitor's `packaging/remediation/README.md`. The consumer
@@ -98,8 +101,8 @@ shared lock for their entire lifetime, including time spent waiting for
 Docket during recovery. AG also reserves the SQLite writer slot on Docket's
 local `state.sqlite` before inspection and holds the systemd executor's
 path and store locks through retirement. This blocks a concurrent settlement
-commit and new mechanics. A matching terminal receipt is immutable, so a
-delayed ordinary reconciliation can only return the same unknown. AG rolls
+commit and new mechanics. The terminal receipt is immutable, so delayed
+ordinary reconciliation cannot produce a known outcome. AG rolls
 back the empty Docket transaction. Use the matching local AG and Docket
 versions and retain the genesis-pinned programs and key material.
 
@@ -111,6 +114,13 @@ success. A retry checks the original request, replay, Docket and executor
 evidence, and every file digest across both locations. A conflicting or
 unaccounted move stops the operation. The archived campaign still requires
 reconciliation. The disposition is separate from the governed transition log.
+
+Both AG and Monitor dispositions retain the operator testimony and the
+same inspection. Under `inspection`, the original Docket record lives at
+`current.state.reconciliation_required.indeterminate`, including `evidence`
+and `reconciliation`. The full canonical receipt is in `executor_receipt`
+and its SHA-256 digest is in `executor.receipt`. Neither record replaces
+the other or establishes whether Start ran.
 
 The loopback-only read interface is presented as **Phosphor-ng**, with the
 qualified Rust package/binary name `ag-operator-ui`. Its campaign/occurrence

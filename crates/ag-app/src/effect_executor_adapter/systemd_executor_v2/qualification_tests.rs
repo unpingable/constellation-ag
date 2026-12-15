@@ -260,6 +260,11 @@ fn no_effect_and_outcome_unknown_remain_distinct_terminal_classes() {
         let (outcome, calls) = run_script(&plan, &dispatch, empty_observation(terminal));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{label}");
         assert_eq!(outcome.outcome, expected, "{label}");
+        assert_eq!(
+            inspect_indeterminate_attempt(&plan, &dispatch).is_ok(),
+            expected == EffectExecutorOutcomeClassV1::Indeterminate,
+            "{label}"
+        );
         let raw = reopen_systemd_dbus_evidence(&plan, &dispatch).unwrap();
         let evidence: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(evidence["outcome_class"], label);
@@ -702,6 +707,7 @@ fn emit_systemd_schema_fixtures() {
 #[test]
 fn archive_inspection_refuses_reconcilable_receipts_and_busy_or_unfinished_attempts() {
     let (_dir, plan, dispatch) = fixture();
+    assert!(inspect_indeterminate_attempt(&plan, &dispatch).is_err());
     let (known, _) = run_script(&plan, &dispatch, success_observation());
     assert!(inspect_indeterminate_attempt(&plan, &dispatch).is_err());
     assert_eq!(

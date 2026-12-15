@@ -980,13 +980,21 @@ pub(super) fn inspect_indeterminate_attempt(
     ExecutionLockV2::validate_existing(&plan.attempt_store)?;
     let lock =
         ExecutionLockV2::acquire(&plan.attempt_store, 0)?.ok_or("systemd_attempt_in_progress")?;
-    let (_, _, outcome) = read_terminal_attempt(plan, dispatch)?;
+    let (_, record, outcome) = read_terminal_attempt(plan, dispatch)?;
     lock.validate_current_paths()?;
     if outcome.outcome != EffectExecutorOutcomeClassV1::Indeterminate {
         return Err("retained mechanics receipt can settle the attempt".to_owned());
     }
+    let body = record
+        .receipt_body
+        .as_deref()
+        .ok_or("effect-executor-receipt-body-missing")?;
+    if Digest::hash_bytes(body) != outcome.receipt {
+        return Err("systemd-receipt-identity".to_owned());
+    }
     Ok(super::IndeterminateInspection {
         executor: outcome,
+        executor_receipt: serde_json::from_slice(body).map_err(|error| error.to_string())?,
         _lock: lock,
     })
 }

@@ -614,9 +614,9 @@ fn main() -> anyhow::Result<()> {
             }
             let plan =
                 load_effect_executor_systemd_plan(&executor_plan).map_err(anyhow::Error::msg)?;
-            let executor = inspect_indeterminate_systemd(&current, profile, digest, &plan)
+            let inspection = inspect_indeterminate_systemd(&current, profile, digest, &plan)
                 .map_err(anyhow::Error::msg)?;
-            write_exact(&serde_json::json!({"current": current, "executor": executor.executor}))
+            write_exact(&archive::inspection_evidence(&current, &inspection))
         }
         Command::ArchiveIndeterminate {
             database,

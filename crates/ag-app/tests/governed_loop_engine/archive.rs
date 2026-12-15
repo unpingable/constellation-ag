@@ -97,7 +97,7 @@ fn terminal_receipt(
     terminal.receipt
 }
 
-fn fixture(root: &Path, conflict: bool) -> Value {
+fn fixture(root: &Path, transport_loss: bool) -> Value {
     let (profile, signer) = profile(root);
     let digest_profile = Digest::hash_domain(RUNTIME_PROFILE_DIGEST_DOMAIN_V1, &profile);
     let mut plan = systemd_plan(CANARY_UNIT, "inactive", Some(digest_profile.clone()));
@@ -150,8 +150,13 @@ fn fixture(root: &Path, conflict: bool) -> Value {
     let issuance = dispatched.issuance().unwrap();
     let custody = dispatched.docket_custody().unwrap();
     let receipt = terminal_receipt(&plan, issuance, custody);
-    let evidence = if conflict {
-        digest("different-unknown")
+    let evidence = if transport_loss {
+        // First evidence from g-recovery-2/unknown/docket-inspect.json.
+        // Rebind it to this signed fixture. Like the installed executor,
+        // recover a started reservation independently of Docket's first error.
+        "sha256:982c506ece9a221b9ec3072d41894cd8720c58b826e5e9050c40ffef1292086b"
+            .parse()
+            .unwrap()
     } else {
         receipt
     };
@@ -221,14 +226,64 @@ fn assert_refused(out: &Output, expected: &str) {
 }
 
 #[test]
-fn conflicting_terminal_unknown() {
+fn installed_transport_loss_and_terminal_receipt_are_both_inspectable() {
     let dir = tempfile::tempdir().unwrap();
-    fixture(dir.path(), true);
-    assert_refused(
-        &command(dir.path(), "inspect-indeterminate")
-            .output()
-            .unwrap(),
-        "terminal unknown",
+    let root = dir.path();
+    let report = fixture(root, true);
+    let inspection = success(&command(root, "inspect-indeterminate").output().unwrap());
+    assert_both_unknowns(root, &report, &inspection);
+}
+
+fn assert_both_unknowns(root: &Path, report: &Value, inspection: &Value) {
+    let first = &report["record"]["indeterminate"];
+    let custody = &report["record"]["custody"];
+    let (digest, body): (String, Vec<u8>) =
+        rusqlite::Connection::open(root.join("attempts.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT receipt, receipt_body FROM docket_effect_attempt",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert_ne!(first["evidence"], digest);
+    assert_eq!(
+        &inspection["current"]["state"]["reconciliation_required"]["indeterminate"],
+        first
+    );
+    assert_eq!(
+        inspection["executor"],
+        json!({
+            "attempt":custody["attempt"], "marker":custody["executor_marker"],
+            "outcome":"indeterminate", "receipt":digest
+        })
+    );
+    assert_eq!(
+        serde_jcs::to_vec(&inspection["executor_receipt"]).unwrap(),
+        body
+    );
+}
+
+#[test]
+#[ignore = "root CLI, run in a disposable user namespace with unshare -Ur"]
+fn archive_retains_distinct_unknowns_for_one_bound_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let report = fixture(root, true);
+    let req = request(&report);
+    let result = success(&archive(root, &req));
+    let target = Path::new(result["evidence"]["archive"].as_str().unwrap());
+    let saved: Value =
+        serde_json::from_slice(&fs::read(target.join("ag-disposition.json")).unwrap()).unwrap();
+    assert_eq!(saved, result["evidence"]);
+    assert_eq!(saved["request"], req);
+    assert_both_unknowns(root, &report, &saved["inspection"]);
+    assert_eq!(success(&archive(root, &req)), result);
+    let archived = CampaignEngineV1::open(&target.join("campaign.sqlite")).unwrap();
+    assert_eq!(archived.replay().unwrap().settlements, 0);
+    assert_eq!(
+        serde_json::to_value(archived.current().unwrap().indeterminate()).unwrap(),
+        report["record"]["indeterminate"]
     );
 }
 
@@ -236,7 +291,7 @@ fn conflicting_terminal_unknown() {
 fn authenticated_docket_binding() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let valid = fixture(root, false);
+    let valid = fixture(root, true);
     let inspect = || command(root, "inspect-indeterminate").output().unwrap();
     let out = inspect();
     assert!(
@@ -245,6 +300,8 @@ fn authenticated_docket_binding() {
         String::from_utf8_lossy(&out.stderr)
     );
     for path in [
+        "/record/custody/executor_marker",
+        "/record/custody/attempt",
         "/record/executor_binding",
         "/record/executor_program_digest",
         "/record/executor_plan",
@@ -335,7 +392,7 @@ fn archive_fences_recovery_settlement_and_wal() {
 fn archive_resumes_every_file_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let req = request(&fixture(root, false));
+    let req = request(&fixture(root, true));
     let files = [
         "campaign.sqlite",
         "campaign.sqlite.intervention-receipts",

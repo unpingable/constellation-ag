@@ -130,6 +130,17 @@ fn lock_ledgers(parent: &Path, target: &Path, name: &str) -> Result<Vec<File>> {
     Ok(locks)
 }
 
+pub(super) fn inspection_evidence(
+    current: &ag_campaign::governed::OccurrenceSnapshotV1,
+    inspection: &ag_app::effect_executor_adapter::IndeterminateInspection,
+) -> Value {
+    json!({
+        "current": current,
+        "executor": inspection.executor,
+        "executor_receipt": inspection.executor_receipt,
+    })
+}
+
 pub(super) fn retire(
     database: &Path,
     docket: &Path,
@@ -223,7 +234,7 @@ pub(super) fn retire(
     let evidence = json!({
         "archive":target, "request":request, "operator_uid":nix::unistd::geteuid().as_raw(),
         "at_unix_ms": timestamp,
-        "inspection":{"current":current,"executor":inspection.executor}, "files":files,
+        "inspection":inspection_evidence(&current, &inspection), "files":files,
     });
     if let Some(original) = prior {
         ensure!(
