@@ -652,6 +652,8 @@ fn load_enrolled_runtime(path: &Path) -> Result<EnrolledRuntimeV1, String> {
     {
         return Err("effect-executor-deployment-schema-or-path".to_owned());
     }
+    let _directory = crate::governed_loop::campaign_reader(&deployment.campaign_database)
+        .map_err(|error| format!("effect-executor-campaign-busy:{error}"))?;
     let connection = Connection::open_with_flags(
         &deployment.campaign_database,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -773,7 +775,6 @@ pub fn verify_authorized_dispatch_v2(
             .as_ref()
             .ok_or_else(|| "effect-executor-v2-plan-required".to_owned())?,
         &plan.identity()?,
-        &input.dispatch,
         input,
         operation,
     )
@@ -794,7 +795,6 @@ pub fn verify_authorized_systemd_dispatch_v2(
             .as_ref()
             .ok_or_else(|| "systemd-executor-authorization-required".to_owned())?,
         &plan.identity()?,
-        &input.dispatch,
         input,
         operation,
     )
@@ -803,7 +803,6 @@ pub fn verify_authorized_systemd_dispatch_v2(
 fn verify_authorized_dispatch(
     expected: &EffectAuthorizationInputsV2,
     plan_identity: &Digest,
-    _dispatch: &EffectExecutorDispatchV1,
     input: &AuthorizedEffectDispatchV2,
     operation: &str,
 ) -> Result<EffectExecutorDispatchV1, String> {
@@ -813,8 +812,39 @@ fn verify_authorized_dispatch(
         .map_err(|error| format!("effect-executor-self-path:{error}"))?;
     let self_bytes = std::fs::read("/proc/self/exe")
         .map_err(|error| format!("effect-executor-self-identity:{error}"))?;
+    let record = verify_bound_dispatch(
+        expected,
+        plan_identity,
+        input,
+        &enrolled,
+        &executable_path,
+        &self_bytes,
+    )?;
+    match operation {
+        "execute"
+            if record.status == "accepted"
+                && record.settlement.is_none()
+                && record.indeterminate.is_none() => {}
+        "reconcile"
+            if matches!(
+                record.status.as_str(),
+                "accepted" | "indeterminate" | "settled"
+            ) => {}
+        _ => return Err("effect-executor-docket-status-not-admitting".to_owned()),
+    }
+    Ok(input.dispatch.clone())
+}
+
+fn verify_bound_dispatch(
+    expected: &EffectAuthorizationInputsV2,
+    plan_identity: &Digest,
+    input: &AuthorizedEffectDispatchV2,
+    enrolled: &EnrolledRuntimeV1,
+    executable_path: &Path,
+    self_bytes: &[u8],
+) -> Result<DocketInspectionRecordV1, String> {
     let (authority, trust_bytes) =
-        bind_enrolled_docket(expected, &enrolled, &executable_path, &self_bytes)?;
+        bind_enrolled_docket(expected, enrolled, executable_path, self_bytes)?;
     if input.schema != DOCKET_EXECUTOR_DISPATCH_SCHEMA_V2 {
         return Err("effect-executor-dispatch-schema".to_owned());
     }
@@ -861,6 +891,44 @@ fn verify_authorized_dispatch(
     if issuance.key.campaign.as_digest() != &enrolled.campaign {
         return Err("effect-executor-campaign-substitution".to_owned());
     }
+    verify_issuance_custody(&issuance, input)?;
+    let custody = &input.custody;
+
+    // The Docket accept transaction commits custody before executor delivery.
+    // The same read-only inspection is valid on historical reconciliation;
+    // neither branch asks for current standing or a new issuance window.
+    let record = inspect_docket(authority, &issuance)?;
+    if record.authentication != *authentication
+        || record.custody != *custody
+        || record.executor_plan != plan_identity.as_str()
+    {
+        return Err("effect-executor-docket-inspection-substitution".to_owned());
+    }
+    let program_digest =
+        Digest::hash_domain("docket.governed-loop.executor-program/v1", self_bytes);
+    let binding = serde_json::json!({
+        "plan": record.executor_plan,
+        "program_digest": program_digest.as_str(),
+    });
+    let binding = JcsDocument::canonicalize(&binding)
+        .map_err(|error| format!("effect-executor-docket-binding:{error}"))?;
+    if record.executor_program_digest != program_digest.as_str()
+        || record.executor_binding
+            != Digest::hash_domain(
+                "docket.governed-loop.executor-binding/v1",
+                binding.as_bytes(),
+            )
+            .as_str()
+    {
+        return Err("effect-executor-docket-executor-substitution".to_owned());
+    }
+    Ok(record)
+}
+
+fn verify_issuance_custody(
+    issuance: &AgIssuanceV1,
+    input: &AuthorizedEffectDispatchV2,
+) -> Result<(), String> {
     let basis = serde_json::json!({
         "key": issuance.key,
         "program": issuance.program,
@@ -908,47 +976,7 @@ fn verify_authorized_dispatch(
         return Err("effect-executor-attempt-marker-binding".to_owned());
     }
 
-    // The Docket accept transaction commits custody before executor delivery.
-    // The same read-only inspection is valid on historical reconciliation;
-    // neither branch asks for current standing or a new issuance window.
-    let record = inspect_docket(authority, &issuance)?;
-    if record.authentication != *authentication
-        || record.custody != *custody
-        || record.executor_plan != plan_identity.as_str()
-    {
-        return Err("effect-executor-docket-inspection-substitution".to_owned());
-    }
-    let program_digest =
-        Digest::hash_domain("docket.governed-loop.executor-program/v1", &self_bytes);
-    let binding = serde_json::json!({
-        "plan": record.executor_plan,
-        "program_digest": program_digest.as_str(),
-    });
-    let binding = JcsDocument::canonicalize(&binding)
-        .map_err(|error| format!("effect-executor-docket-binding:{error}"))?;
-    if record.executor_program_digest != program_digest.as_str()
-        || record.executor_binding
-            != Digest::hash_domain(
-                "docket.governed-loop.executor-binding/v1",
-                binding.as_bytes(),
-            )
-            .as_str()
-    {
-        return Err("effect-executor-docket-executor-substitution".to_owned());
-    }
-    match operation {
-        "execute"
-            if record.status == "accepted"
-                && record.settlement.is_none()
-                && record.indeterminate.is_none() => {}
-        "reconcile"
-            if matches!(
-                record.status.as_str(),
-                "accepted" | "indeterminate" | "settled"
-            ) => {}
-        _ => return Err("effect-executor-docket-status-not-admitting".to_owned()),
-    }
-    Ok(input.dispatch.clone())
+    Ok(())
 }
 
 fn inspect_docket(
@@ -1005,6 +1033,14 @@ fn inspect_docket(
     Ok(record)
 }
 
+/// Keeps the same path and inode locks as execution and reconciliation
+/// until the caller has finished retiring the campaign.
+pub struct IndeterminateInspection {
+    /// Verified terminal receipt.
+    pub executor: EffectExecutorOutcomeV1,
+    _lock: systemd_executor_v2::ExecutionLockV2,
+}
+
 /// Inspect the exact C1 attempt without executing or reconciling anything.
 ///
 /// # Errors
@@ -1013,42 +1049,92 @@ fn inspect_docket(
 /// systemd evidence all identify the same indeterminate attempt.
 pub fn inspect_indeterminate_systemd(
     current: &ag_campaign::governed::OccurrenceSnapshotV1,
-    authority: &GovernedDocketRootV1,
+    profile: GovernedRuntimeProfileV1,
+    profile_digest: Digest,
     plan: &EffectExecutorSystemdPlanV2,
-) -> Result<EffectExecutorOutcomeV1, String> {
+) -> Result<IndeterminateInspection, String> {
     let unknown = current
         .indeterminate()
         .ok_or("campaign is not indeterminate")?;
     let issuance = current.issuance().ok_or("missing issuance")?;
     let custody = current.docket_custody().ok_or("missing custody")?;
-    if current.has_recovery_placeholder()
-        || authority.schema != GOVERNED_DOCKET_ROOT_SCHEMA_V1
-        || !authority.state_directory.is_absolute()
-    {
+    if current.has_recovery_placeholder() {
         return Err("require confirmed Docket indeterminacy".to_owned());
     }
-    authority
-        .docket_program
-        .verify(true)
+    let enrolled = EnrolledRuntimeV1 {
+        campaign: current.key().campaign.as_digest().clone(),
+        profile_digest,
+        profile,
+    };
+    let authority = &enrolled.profile.docket;
+    // Reconstruct the exact deterministic Ed25519 envelope from genesis,
+    // never accepting the inspector's authentication as its own witness.
+    let key = authority
+        .issuer_key
+        .verify(false)
         .map_err(|e| e.to_string())?;
-    let record = inspect_docket(authority, issuance)?;
+    let signed_issuance = crate::governed_ports::AgIssuanceSignerV1::from_pkcs8(
+        &authority.issuer_principal,
+        &authority.issuer_key_id,
+        &key,
+    )
+    .and_then(|signer| signer.sign(issuance))
+    .map_err(|e| e.to_string())?;
+    let input = AuthorizedEffectDispatchV2 {
+        schema: DOCKET_EXECUTOR_DISPATCH_SCHEMA_V2.to_owned(),
+        signed_issuance,
+        custody: custody.clone(),
+        dispatch: EffectExecutorDispatchV1 {
+            attempt: custody.attempt.as_digest().clone(),
+            marker: custody.executor_marker.as_digest().clone(),
+            work_schema: issuance.work_schema.clone(),
+            work: issuance.work.clone(),
+            subject: issuance.subject.clone(),
+            scope: issuance.scope.clone(),
+        },
+    };
+    let inspection = systemd_executor_v2::inspect_indeterminate_attempt(plan, &input.dispatch)?;
+    let record = verify_bound_dispatch(
+        plan.authorization
+            .as_ref()
+            .ok_or("systemd-executor-authorization-required")?,
+        &plan.identity()?,
+        &input,
+        &enrolled,
+        &authority.executor_adapter.path,
+        &authority
+            .executor_adapter
+            .verify(true)
+            .map_err(|e| e.to_string())?,
+    )?;
     if record.status != "indeterminate"
         || record.settlement.is_some()
-        || record.custody != *custody
-        || record.executor_plan != issuance.work.as_str()
         || record.indeterminate != Some(serde_json::to_value(unknown).map_err(|e| e.to_string())?)
     {
         return Err("Docket does not confirm this indeterminate attempt".to_owned());
     }
-    let dispatch = EffectExecutorDispatchV1 {
-        attempt: custody.attempt.as_digest().clone(),
-        marker: custody.executor_marker.as_digest().clone(),
-        work_schema: issuance.work_schema.clone(),
-        work: issuance.work.clone(),
-        subject: issuance.subject.clone(),
-        scope: issuance.scope.clone(),
-    };
-    systemd_executor_v2::inspect_indeterminate_attempt(plan, &dispatch)
+    // Docket projects an indeterminate executor receipt into the evidence
+    // field and hashes this exact tuple for the reconciliation reference.
+    let outcome = &inspection.executor;
+    let reconciliation = Digest::hash_domain(
+        "docket.governed-loop.reconciliation/v1",
+        format!(
+            "{}:{}:{}",
+            issuance.issuance.as_str(),
+            outcome.attempt.as_str(),
+            outcome.receipt.as_str()
+        )
+        .as_bytes(),
+    );
+    if unknown.issuance != issuance.issuance
+        || unknown.attempt.as_digest() != &outcome.attempt
+        || custody.executor_marker.as_digest() != &outcome.marker
+        || unknown.evidence != outcome.receipt
+        || unknown.reconciliation.as_digest() != &reconciliation
+    {
+        return Err("executor terminal unknown differs from AG/Docket".to_owned());
+    }
+    Ok(inspection)
 }
 
 struct PlanArtifactSourceV1 {

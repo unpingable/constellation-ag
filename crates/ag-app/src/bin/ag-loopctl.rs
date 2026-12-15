@@ -13,6 +13,9 @@
 //! records and invokes external currentness/authority owners at each live
 //! boundary.  The `SQLite` campaign store is the sole program-counter owner.
 
+#[path = "ag_loopctl/archive.rs"]
+mod archive;
+
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
@@ -143,6 +146,20 @@ enum Command {
         docket_state: PathBuf,
         #[arg(long)]
         executor_plan: PathBuf,
+    },
+    /// As root, retire an exact terminal unknown without settling it.
+    ArchiveIndeterminate {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        docket: PathBuf,
+        #[arg(long)]
+        docket_state: PathBuf,
+        #[arg(long)]
+        executor_plan: PathBuf,
+        /// JSON with exact episode coordinates and the operator attestation.
+        #[arg(long)]
+        request: String,
     },
     /// Deterministically replay and verify the authoritative store.
     Replay {
@@ -582,7 +599,7 @@ fn main() -> anyhow::Result<()> {
             docket,
             docket_state,
         } => {
-            let (engine, profile) = open_bound(&database)?;
+            let (engine, profile, digest) = open_bound_with_digest(&database)?;
             let current = engine.current()?;
             if current.indeterminate().is_none() {
                 bail!("campaign is not indeterminate");
@@ -597,9 +614,28 @@ fn main() -> anyhow::Result<()> {
             }
             let plan =
                 load_effect_executor_systemd_plan(&executor_plan).map_err(anyhow::Error::msg)?;
-            let executor = inspect_indeterminate_systemd(&current, &profile.docket, &plan)
+            let executor = inspect_indeterminate_systemd(&current, profile, digest, &plan)
                 .map_err(anyhow::Error::msg)?;
-            write_exact(&serde_json::json!({"current": current, "executor": executor}))
+            write_exact(&serde_json::json!({"current": current, "executor": executor.executor}))
+        }
+        Command::ArchiveIndeterminate {
+            database,
+            docket,
+            docket_state,
+            executor_plan,
+            request,
+        } => {
+            if !nix::unistd::geteuid().is_root() {
+                bail!("archive-indeterminate requires root");
+            }
+            let result = archive::retire(
+                &database,
+                &docket,
+                &docket_state,
+                &executor_plan,
+                &strict_json_from_slice(request.as_bytes())?,
+            )?;
+            write_exact(&result)
         }
         Command::Replay { database } => {
             let (engine, _) = open_bound(&database)?;
@@ -989,9 +1025,15 @@ fn open_bound_with_digest(
     database: &Path,
 ) -> anyhow::Result<(CampaignEngineV1, GovernedRuntimeProfileV1, Digest)> {
     let engine = CampaignEngineV1::open(database)?;
-    let stored = engine
-        .runtime_profile()?
-        .context("campaign was not created through the genesis-bound production surface")?;
+    let (profile, digest) = decode_profile(engine.runtime_profile()?)?;
+    Ok((engine, profile, digest))
+}
+
+fn decode_profile(
+    stored: Option<ag_store::campaign::StoredRuntimeProfileV1>,
+) -> anyhow::Result<(GovernedRuntimeProfileV1, Digest)> {
+    let stored =
+        stored.context("campaign was not created through the genesis-bound production surface")?;
     if stored.schema != GOVERNED_RUNTIME_PROFILE_SCHEMA_V1 {
         bail!("campaign runtime profile schema is not supported");
     }
@@ -1000,7 +1042,7 @@ fn open_bound_with_digest(
     if profile.schema != stored.schema {
         bail!("campaign runtime profile schema binding is inconsistent");
     }
-    Ok((engine, profile, stored.digest))
+    Ok((profile, stored.digest))
 }
 
 fn submit_intervention(

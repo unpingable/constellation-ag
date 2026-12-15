@@ -582,7 +582,7 @@ impl StoreFileIdentityV2 {
     }
 }
 
-struct ExecutionLockV2 {
+pub(super) struct ExecutionLockV2 {
     path_lock: File,
     _store_lock: File,
     store_path: PathBuf,
@@ -975,7 +975,7 @@ fn reject_audit_store_wal(store_cut: &Path) -> Result<(), String> {
 pub(super) fn inspect_indeterminate_attempt(
     plan: &EffectExecutorSystemdPlanV2,
     dispatch: &EffectExecutorDispatchV1,
-) -> Result<EffectExecutorOutcomeV1, String> {
+) -> Result<super::IndeterminateInspection, String> {
     validate_dispatch(plan, dispatch)?;
     ExecutionLockV2::validate_existing(&plan.attempt_store)?;
     let lock =
@@ -985,7 +985,10 @@ pub(super) fn inspect_indeterminate_attempt(
     if outcome.outcome != EffectExecutorOutcomeClassV1::Indeterminate {
         return Err("retained mechanics receipt can settle the attempt".to_owned());
     }
-    Ok(outcome)
+    Ok(super::IndeterminateInspection {
+        executor: outcome,
+        _lock: lock,
+    })
 }
 
 fn read_terminal_attempt(

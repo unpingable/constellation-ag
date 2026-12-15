@@ -728,12 +728,16 @@ fn archive_inspection_refuses_reconcilable_receipts_and_busy_or_unfinished_attem
         .unwrap()
         .unwrap();
     assert_eq!(
-        inspect_indeterminate_attempt(&plan, &dispatch).unwrap_err(),
+        inspect_indeterminate_attempt(&plan, &dispatch)
+            .err()
+            .unwrap(),
         "systemd_attempt_in_progress"
     );
     drop(held);
     assert_eq!(
-        inspect_indeterminate_attempt(&plan, &dispatch).unwrap(),
+        inspect_indeterminate_attempt(&plan, &dispatch)
+            .unwrap()
+            .executor,
         unknown
     );
     let mut wrong = dispatch.clone();

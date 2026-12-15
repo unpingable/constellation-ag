@@ -79,16 +79,38 @@ structured inspection surface, and honest physical-environment limits are in
 
 For Monitor's enrolled systemd Start profile, `ag-loopctl
 inspect-indeterminate --database DB --executor-plan PLAN --docket DOCKET
---docket-state DIR` checks the current occurrence against replay, the
-genesis-pinned Docket inspector and the locked executor store. It returns
-the current snapshot and an exact terminal indeterminate receipt. It
-refuses if the store is busy, a reservation is incomplete, evidence is
-missing or a retained receipt could settle the attempt. This command leaves
-reconciliation and campaign state unchanged. Root operators archive through
-`constellation-remediation-consumer --archive-indeterminate` with the
-campaign, attempt, reason and observed unit state as described in Monitor's
-`packaging/remediation/README.md`. That procedure also closes the consumer
-episode and keeps the original uncertainty.
+--docket-state DIR` checks replay and the genesis-pinned Docket record using
+the same signed issuance, custody, plan and executor binding checks as
+execution. The terminal executor receipt must reproduce the exact AG and
+Docket unknown, including the evidence digest and reconciliation reference.
+A transport error followed by a different terminal unknown fails this check.
+Inspection alone provides no lasting fence.
+
+Root operators use `constellation-remediation-consumer --archive-indeterminate`
+as described in Monitor's `packaging/remediation/README.md`. The consumer
+holds its pass lock and invokes `ag-loopctl archive-indeterminate` with the
+same four paths and a JSON `--request` naming the campaign, occurrence,
+issuance, attempt, work, reason and observed unit state. Running the AG
+subcommand alone leaves the consumer episode open.
+
+AG reserves the campaign directory exclusively. Ordinary engines take a
+shared lock for their entire lifetime, including time spent waiting for
+Docket during recovery. AG also reserves the SQLite writer slot on Docket's
+local `state.sqlite` before inspection and holds the systemd executor's
+path and store locks through retirement. This blocks a concurrent settlement
+commit and new mechanics. A matching terminal receipt is immutable, so a
+delayed ordinary reconciliation can only return the same unknown. AG rolls
+back the empty Docket transaction. Use the matching local AG and Docket
+versions and retain the genesis-pinned programs and key material.
+
+The live directory contains other files and earlier archives. AG checkpoints
+the campaign and intervention ledger, writes private `ag-disposition.json`
+under `archive/<campaign>/`, then retires the main database by atomic rename.
+It moves only inventoried sidecars and syncs both directories before reporting
+success. A retry checks the original request, replay, Docket and executor
+evidence, and every file digest across both locations. A conflicting or
+unaccounted move stops the operation. The archived campaign still requires
+reconciliation. The disposition is separate from the governed transition log.
 
 The loopback-only read interface is presented as **Phosphor-ng**, with the
 qualified Rust package/binary name `ag-operator-ui`. Its campaign/occurrence

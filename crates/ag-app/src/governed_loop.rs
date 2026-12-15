@@ -726,6 +726,19 @@ pub enum CampaignEngineErrorV1 {
 /// One production-reachable canonical campaign engine.
 pub struct CampaignEngineV1 {
     store: CampaignStoreV1,
+    // Drop SQLite before releasing the shared lock. Recovery can call an
+    // external process between transactions, so SQLite alone is insufficient.
+    _directory: std::fs::File,
+}
+
+pub(crate) fn campaign_reader(database: &Path) -> Result<std::fs::File, CampaignStoreErrorV1> {
+    let parent = database
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = std::fs::File::open(parent)?;
+    directory.try_lock_shared().map_err(std::io::Error::from)?;
+    Ok(directory)
 }
 
 impl CampaignEngineV1 {
@@ -750,8 +763,12 @@ impl CampaignEngineV1 {
             residuals,
             budget,
         )?;
+        let directory = campaign_reader(database)?;
         let store = CampaignStoreV1::create(database, &initial, now_unix_ms)?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            _directory: directory,
+        })
     }
 
     /// Creates one campaign whose production boundary profile is committed in
@@ -777,18 +794,23 @@ impl CampaignEngineV1 {
             residuals,
             budget,
         )?;
+        let directory = campaign_reader(database)?;
         let store = CampaignStoreV1::create_with_runtime_profile(
             database,
             &initial,
             Some((runtime_profile_schema, runtime_profile_jcs)),
             now_unix_ms,
         )?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            _directory: directory,
+        })
     }
 
     /// Opens an existing campaign without reconstructing freshness or authority.
     pub fn open(database: &Path) -> Result<Self, CampaignEngineErrorV1> {
         Ok(Self {
+            _directory: campaign_reader(database)?,
             store: CampaignStoreV1::open(database)?,
         })
     }

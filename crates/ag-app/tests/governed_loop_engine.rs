@@ -444,8 +444,10 @@ impl FakeDocket {
             )),
             attempt: DocketAttemptRefV1::for_issuance(&issuance.issuance),
             executor_marker: ExecutorAttemptMarkerRefV1::from_digest(Digest::hash_domain(
-                "ag-governed-engine-test/executor-marker/v1",
-                issuance.issuance.as_str().as_bytes(),
+                "docket.governed-loop.executor-marker/v1",
+                DocketAttemptRefV1::for_issuance(&issuance.issuance)
+                    .as_str()
+                    .as_bytes(),
             )),
             accepted_at_unix_ms: NOW + 10,
         }
@@ -4860,3 +4862,6 @@ fn contradictory_precondition_neither_authorizes_nor_completes() {
     }
     assert_eq!(engine.current().unwrap(), before);
 }
+
+#[path = "governed_loop_engine/archive.rs"]
+mod archive;
