@@ -1927,6 +1927,34 @@ fn interrupted_dispatch(directory: &TempDir, docket: &mut FakeDocket) -> Occurre
 }
 
 #[test]
+fn restart_after_dispatch_retains_placeholder_while_docket_stays_accepted() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("campaign.sqlite");
+    let mut docket = FakeDocket::default();
+    let dispatched = interrupted_dispatch(&directory, &mut docket);
+    let mut engine = CampaignEngineV1::open(&database).unwrap();
+    let CampaignRecoveryV1::Advanced(first) = engine.recover(&mut docket, NOW + 6).unwrap() else {
+        panic!("expected explicit reconciliation")
+    };
+    assert!(first.has_recovery_placeholder());
+    assert_eq!(first.prior_state_digest(), dispatched.state_digest());
+    let replay = engine.replay().unwrap();
+    assert_eq!(
+        (replay.ag_spends, replay.docket_attempts, replay.settlements),
+        (1, 1, 0)
+    );
+    drop(engine);
+
+    let mut engine = CampaignEngineV1::open(&database).unwrap();
+    let CampaignRecoveryV1::Advanced(second) = engine.recover(&mut docket, NOW + 7).unwrap() else {
+        panic!("expected the existing reconciliation")
+    };
+    assert_eq!(second.state_digest(), first.state_digest());
+    assert_eq!(engine.replay().unwrap(), replay);
+    assert_eq!(docket.accept_calls(), 1);
+}
+
+#[test]
 fn restart_after_dispatch_keeps_docket_indeterminacy() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("campaign.sqlite");

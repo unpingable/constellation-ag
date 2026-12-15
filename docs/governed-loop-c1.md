@@ -219,8 +219,10 @@ authority or a transition by itself.
 
 On restart from `Dispatched`, AG queries Docket before writing a transition.
 An unsuccessful query leaves the dispatch intact. Only a matching `Accepted`
-response creates an AG placeholder in `ReconciliationRequired`. Recovery
-records Docket's exact indeterminacy or settlement directly when available.
+response creates an AG placeholder in `ReconciliationRequired`. Further
+matching `Accepted` answers leave the snapshot and journal unchanged across
+restarts. Recovery records Docket's exact indeterminacy or settlement
+directly when available.
 If indeterminacy arrives later, it replaces only the placeholder for that
 attempt. The attempt stays fenced until exact settlement.
 
@@ -265,7 +267,7 @@ timing assumptions.
 | 8 | basis changes before consequence | `a_changed_basis_between_record_and_decide_keeps_the_proposal_unjudged`; `tightened_catalog_before_spend_refuses_and_preserves_state` |
 | 9 | crash before spend | `restart_at_each_consequence_boundary_preserves_pc_and_never_recreates_authority` |
 | 10 | crash after spend, before custody | same witness; `custody_crash_recovers_to_reconciliation_without_respend_or_repeat` |
-| 11 | crash after dispatch, before receipt | `restart_after_dispatch_keeps_docket_indeterminacy`, `restart_after_dispatch_replaces_only_the_placeholder_then_allows_fresh_work`, `restart_after_dispatch_records_only_the_exact_settlement` |
+| 11 | crash after dispatch, before receipt | `restart_after_dispatch_retains_placeholder_while_docket_stays_accepted`, `restart_after_dispatch_keeps_docket_indeterminacy`, `restart_after_dispatch_replaces_only_the_placeholder_then_allows_fresh_work`, `restart_after_dispatch_records_only_the_exact_settlement` |
 | 12 | effect possible, receipt missing | `indeterminate_attempt_blocks_repeat_until_exact_settlement` |
 | 13 | reconciliation says occurred | `exact_reconciliation_and_settlement_replay_are_idempotent_but_substitution_refuses` |
 | 14 | reconciliation says not occurred/unknown | `unknown_outcome_can_only_reconcile_or_halt_and_never_repeat`; Docket process suite |
